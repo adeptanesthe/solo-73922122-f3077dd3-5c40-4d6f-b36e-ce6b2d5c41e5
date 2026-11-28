@@ -1,0 +1,14 @@
+services:
+  recall-api:
+    build: .
+    image: recall-api:local
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_PATH: /data/recall.db
+    volumes:
+      - recall-data:/data
+    restart: unless-stopped
+
+volumes:
+  recall-data:
