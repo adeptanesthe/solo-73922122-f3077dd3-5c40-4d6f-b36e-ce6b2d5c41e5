@@ -23,7 +23,10 @@ from .schemas import (
     ObligationOut,
     PlanOut,
     RecallRequest,
+    SettleRequest,
     SettleResult,
+    SetOffOut,
+    SetOffRequest,
     StateOut,
 )
 
@@ -39,7 +42,8 @@ app = FastAPI(
     version=__version__,
     description=(
         "单标的离线还券召回试算。录入现券、还券期限和借出批次，"
-        "求出费用最低的新增召回清单；支持发函、改预计日、整批到账与还券结清。"
+        "求出费用最低的新增召回清单；支持发函、改预计日、整批到账、"
+        "双边抵销与按未交收余量办理实物交收。"
     ),
     lifespan=lifespan,
 )
@@ -65,6 +69,9 @@ def _obligation_out(row: sqlite3.Row) -> ObligationOut:
         id=row["id"],
         due_date=row["due_date"],
         shares=row["shares"],
+        lender=row["lender"],
+        offset_shares=row["offset_shares"],
+        remaining_shares=row["shares"] - row["offset_shares"],
         status=row["status"],
         created_at=row["created_at"],
         settled_at=row["settled_at"],
@@ -78,10 +85,28 @@ def _batch_out(row: sqlite3.Row) -> BatchOut:
         shares=row["shares"],
         expected_arrival=row["expected_arrival"],
         recall_fee=row["recall_fee"],
+        offset_shares=row["offset_shares"],
+        remaining_shares=row["shares"] - row["offset_shares"],
         status=row["status"],
         created_at=row["created_at"],
         recalled_at=row["recalled_at"],
         arrived_at=row["arrived_at"],
+    )
+
+
+def _set_off_out(row: sqlite3.Row) -> SetOffOut:
+    return SetOffOut(
+        id=row["id"],
+        receipt_no=row["receipt_no"],
+        batch_id=row["batch_id"],
+        obligation_id=row["obligation_id"],
+        counterparty=row["counterparty"],
+        offset_shares=row["offset_shares"],
+        batch_original_shares=row["batch_original_shares"],
+        obligation_original_shares=row["obligation_original_shares"],
+        batch_remaining_shares=row["batch_remaining_shares"],
+        obligation_remaining_shares=row["obligation_remaining_shares"],
+        created_at=row["created_at"],
     )
 
 
@@ -105,6 +130,7 @@ def get_state() -> StateOut:
             book=_book_out(book) if book else None,
             obligations=[_obligation_out(row) for row in db.list_obligations(connection)],
             batches=[_batch_out(row) for row in db.list_batches(connection)],
+            set_offs=[_set_off_out(row) for row in db.list_set_offs(connection)],
         )
 
 
@@ -126,7 +152,12 @@ def add_obligation(payload: ObligationCreate) -> ObligationOut:
                 status_code=409,
                 detail=f"还券记录至多 {MAX_OBLIGATIONS} 笔，已达到上限",
             )
-        row = db.create_obligation(connection, payload.due_date.isoformat(), payload.shares)
+        row = db.create_obligation(
+            connection,
+            payload.due_date.isoformat(),
+            payload.shares,
+            payload.lender,
+        )
         return _obligation_out(row)
 
 
@@ -152,26 +183,28 @@ def add_batch(payload: BatchCreate) -> BatchOut:
 
 def _plan_dict(connection: sqlite3.Connection) -> dict:
     book = _require_book(connection)
+    # The recall trial counts unsettled remainders only: set-off legs reduce
+    # what still has to be physically delivered or collected.
     obligations = [
         PlanObligation(
             id=row["id"],
             due_date=date.fromisoformat(row["due_date"]),
-            shares=row["shares"],
+            shares=row["shares"] - row["offset_shares"],
         )
         for row in db.list_obligations(connection)
-        if row["status"] == "open"
+        if row["status"] == "open" and row["shares"] - row["offset_shares"] > 0
     ]
     batches = [
         PlanBatch(
             id=row["id"],
             borrower=row["borrower"],
-            shares=row["shares"],
+            shares=row["shares"] - row["offset_shares"],
             expected_arrival=date.fromisoformat(row["expected_arrival"]),
             recall_fee=row["recall_fee"],
             status=row["status"],
         )
         for row in db.list_batches(connection)
-        if row["status"] != "arrived"
+        if row["status"] != "arrived" and row["shares"] - row["offset_shares"] > 0
     ]
     plan = build_plan(
         available_shares=book["available_shares"],
@@ -272,6 +305,15 @@ def confirm_arrival(batch_id: int) -> BatchOut:
                 status_code=409,
                 detail=f"批次 {batch_id} 尚未发函，不能确认到账",
             )
+        remaining = row["shares"] - row["offset_shares"]
+        if remaining == 0:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"批次 {batch_id} 的未交收余量已全部抵销，无实物股票到账，"
+                    "不能再确认到账"
+                ),
+            )
         timestamp = db.now_iso()
         updated = connection.execute(
             """
@@ -284,16 +326,22 @@ def confirm_arrival(batch_id: int) -> BatchOut:
         if updated.rowcount != 1:
             # Lost a race despite BEGIN IMMEDIATE; re-read and do not credit twice.
             return _batch_out(_get_batch_or_404(connection, batch_id))
+        # Only the physical remainder is credited; offset shares never moved.
         connection.execute(
             "UPDATE book SET available_shares = available_shares + ?, updated_at = ? WHERE id = 1",
-            (row["shares"], timestamp),
+            (remaining, timestamp),
         )
         return _batch_out(_get_batch_or_404(connection, batch_id))
 
 
 @app.post("/api/obligations/{obligation_id}/settle", response_model=SettleResult)
-def settle_obligation(obligation_id: int) -> SettleResult:
-    """Settle one open obligation in full if the book has enough available stock."""
+def settle_obligation(obligation_id: int, payload: SettleRequest) -> SettleResult:
+    """Physically settle an open obligation's remaining shares.
+
+    The reported figure must be a positive integer equal to the obligation's
+    unsettled remainder (original shares less set-off shares).  Anything else
+    is rejected and the book is untouched.
+    """
     with db.write_transaction() as connection:
         book = _require_book(connection)
         row = _get_obligation_or_404(connection, obligation_id)
@@ -301,12 +349,21 @@ def settle_obligation(obligation_id: int) -> SettleResult:
             raise HTTPException(
                 status_code=409, detail=f"还券记录 {obligation_id} 已结清，不能重复结清"
             )
-        before = book["available_shares"]
-        if before < row["shares"]:
+        remaining = row["shares"] - row["offset_shares"]
+        if payload.shares != remaining:
             raise HTTPException(
                 status_code=409,
                 detail=(
-                    f"可用券不足：需 {row['shares']} 股，当前可用 {before} 股，账面不变"
+                    f"实物交收股数必须等于该还券单的未交收余量 {remaining} 股，"
+                    f"本次申报 {payload.shares} 股，账面不变"
+                ),
+            )
+        before = book["available_shares"]
+        if before < remaining:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"可用券不足：需 {remaining} 股，当前可用 {before} 股，账面不变"
                 ),
             )
         timestamp = db.now_iso()
@@ -316,10 +373,108 @@ def settle_obligation(obligation_id: int) -> SettleResult:
         )
         connection.execute(
             "UPDATE book SET available_shares = available_shares - ?, updated_at = ? WHERE id = 1",
-            (row["shares"], timestamp),
+            (remaining, timestamp),
         )
         return SettleResult(
             obligation=_obligation_out(_get_obligation_or_404(connection, obligation_id)),
+            settled_shares=remaining,
             available_shares_before=before,
-            available_shares_after=before - row["shares"],
+            available_shares_after=before - remaining,
         )
+
+
+@app.post("/api/set-offs", response_model=SetOffOut, status_code=201)
+def create_set_off(payload: SetOffRequest) -> SetOffOut:
+    """Book a bilateral set-off under a mutually confirmed receipt number.
+
+    The same counterparty must stand on both legs, each leg must still have
+    enough unsettled remainder, and the offset must be a positive integer.
+    A replayed receipt returns the archived booking unchanged; a receipt
+    number reused with a different request is rejected and the book stays.
+    """
+    with db.write_transaction() as connection:
+        _require_book(connection)
+        existing = db.get_set_off_by_receipt(connection, payload.receipt_no)
+        if existing is not None:
+            if (
+                existing["batch_id"] == payload.batch_id
+                and existing["obligation_id"] == payload.obligation_id
+                and existing["offset_shares"] == payload.offset_shares
+            ):
+                # Idempotent replay of the exact same receipt: return the
+                # archived booking with 200 instead of creating a second row.
+                return JSONResponse(
+                    status_code=200, content=_set_off_out(existing).model_dump(mode="json")
+                )
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"回单号 {payload.receipt_no} 已用于另一笔抵销，"
+                    "不能改报同号回单，账面不变"
+                ),
+            )
+
+        batch = _get_batch_or_404(connection, payload.batch_id)
+        obligation = _get_obligation_or_404(connection, payload.obligation_id)
+
+        if batch["status"] == "arrived":
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"借出批次 {batch['id']} 已整批到账，不属于已发函未到账批次，"
+                    "不能再抵销"
+                ),
+            )
+        if batch["status"] == "pending":
+            raise HTTPException(
+                status_code=409,
+                detail=f"借出批次 {batch['id']} 尚未发召回函，不能办理抵销",
+            )
+        if obligation["status"] == "settled":
+            raise HTTPException(
+                status_code=409,
+                detail=f"还券单 {obligation['id']} 已结清，不能再抵销",
+            )
+        if obligation["lender"] is None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"还券单 {obligation['id']} 未登记出借方，不能办理抵销",
+            )
+        if obligation["lender"] != batch["borrower"]:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "借券方与出借方不一致："
+                    f"批次 {batch['id']} 借券方为 {batch['borrower']}，"
+                    f"还券单 {obligation['id']} 出借方为 {obligation['lender']}，"
+                    "不能抵销，账面不变"
+                ),
+            )
+
+        batch_remaining = batch["shares"] - batch["offset_shares"]
+        obligation_remaining = obligation["shares"] - obligation["offset_shares"]
+        if payload.offset_shares > batch_remaining:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"抵销股数超过借出批次 {batch['id']} 的未交收余量 "
+                    f"{batch_remaining} 股，账面不变"
+                ),
+            )
+        if payload.offset_shares > obligation_remaining:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"抵销股数超过还券单 {obligation['id']} 的未交收余量 "
+                    f"{obligation_remaining} 股，账面不变"
+                ),
+            )
+
+        row = db.book_set_off(
+            connection,
+            receipt_no=payload.receipt_no,
+            batch=batch,
+            obligation=obligation,
+            offset_shares=payload.offset_shares,
+        )
+        return _set_off_out(row)

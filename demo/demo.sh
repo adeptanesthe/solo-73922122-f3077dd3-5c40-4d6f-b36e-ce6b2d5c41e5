@@ -46,8 +46,8 @@ say "8. 整批到账：批次 1 到账 300 股，重复确认不会重复入账"
 post /api/batches/1/arrive '{}'
 post /api/batches/1/arrive '{}'
 
-say "9. 还券：可用券足额才结清（第一笔 300 股）"
-post /api/obligations/1/settle '{}'
+say "9. 还券：按未交收余量申报股数，足额才结清（第一笔 300 股）"
+post /api/obligations/1/settle '{"shares":300}'
 
 say "10. 账面与最新试算"
 get /api/state

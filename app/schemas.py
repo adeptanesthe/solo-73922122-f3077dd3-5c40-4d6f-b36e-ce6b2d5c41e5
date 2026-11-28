@@ -39,12 +39,27 @@ class BookOut(BaseModel):
 class ObligationCreate(BaseModel):
     due_date: date
     shares: int = Field(gt=0)
+    lender: str | None = Field(
+        default=None,
+        max_length=64,
+        description="出借方；登记后该还券单才可与同一对手方的借出批次抵销",
+    )
+
+    @field_validator("lender")
+    @classmethod
+    def lender_not_blank(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _non_blank(value)
 
 
 class ObligationOut(BaseModel):
     id: int
     due_date: date
     shares: int
+    lender: str | None
+    offset_shares: int
+    remaining_shares: int
     status: Literal["open", "settled"]
     created_at: str
     settled_at: str | None
@@ -68,6 +83,8 @@ class BatchOut(BaseModel):
     shares: int
     expected_arrival: date
     recall_fee: int
+    offset_shares: int
+    remaining_shares: int
     status: Literal["pending", "recalled", "arrived"]
     created_at: str
     recalled_at: str | None
@@ -82,10 +99,41 @@ class RecallRequest(BaseModel):
     batch_ids: list[int] = Field(min_length=1, max_length=MAX_BATCHES)
 
 
+class SettleRequest(BaseModel):
+    shares: int = Field(gt=0, description="本次实物交收股数，必须为正整数且等于该还券单的未交收余量")
+
+
 class SettleResult(BaseModel):
     obligation: ObligationOut
+    settled_shares: int
     available_shares_before: int
     available_shares_after: int
+
+
+class SetOffRequest(BaseModel):
+    receipt_no: str = Field(min_length=1, max_length=64, description="双方确认的抵销回单号")
+    batch_id: int = Field(gt=0)
+    obligation_id: int = Field(gt=0)
+    offset_shares: int = Field(gt=0, description="抵销股数，正整数")
+
+    @field_validator("receipt_no")
+    @classmethod
+    def receipt_not_blank(cls, value: str) -> str:
+        return _non_blank(value)
+
+
+class SetOffOut(BaseModel):
+    id: int
+    receipt_no: str
+    batch_id: int
+    obligation_id: int
+    counterparty: str
+    offset_shares: int
+    batch_original_shares: int
+    obligation_original_shares: int
+    batch_remaining_shares: int
+    obligation_remaining_shares: int
+    created_at: str
 
 
 class ProjectionRow(BaseModel):
@@ -139,3 +187,4 @@ class StateOut(BaseModel):
     book: BookOut | None
     obligations: list[ObligationOut]
     batches: list[BatchOut]
+    set_offs: list[SetOffOut]

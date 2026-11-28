@@ -153,7 +153,9 @@ def test_full_recall_lifecycle(client):
     assert patched.json()["expected_arrival"] == "2026-12-05"
 
     # Settle before arrival: only 20 on hand, 150 needed -> unchanged.
-    blocked = client.post(f"/api/obligations/{obligation}/settle")
+    blocked = client.post(
+        f"/api/obligations/{obligation}/settle", json={"shares": 150}
+    )
     assert blocked.status_code == 409
     assert client.get("/api/state").json()["book"]["available_shares"] == 20
 
@@ -165,18 +167,39 @@ def test_full_recall_lifecycle(client):
     assert client.get("/api/state").json()["book"]["available_shares"] == 120
 
     # 120 < 150 still cannot settle.
-    assert client.post(f"/api/obligations/{obligation}/settle").status_code == 409
+    assert (
+        client.post(
+            f"/api/obligations/{obligation}/settle", json={"shares": 150}
+        ).status_code
+        == 409
+    )
+
+    # Reporting the wrong share count is rejected even when stock suffices.
+    assert (
+        client.post(
+            f"/api/obligations/{obligation}/settle", json={"shares": 149}
+        ).status_code
+        == 409
+    )
 
     # Confirm the second batch: 200 available, settle 150, leaving 50.
     assert client.post(f"/api/batches/{second}/arrive").status_code == 200
-    settled = client.post(f"/api/obligations/{obligation}/settle")
+    settled = client.post(
+        f"/api/obligations/{obligation}/settle", json={"shares": 150}
+    )
     assert settled.status_code == 200, settled.text
+    assert settled.json()["settled_shares"] == 150
     assert settled.json()["available_shares_before"] == 200
     assert settled.json()["available_shares_after"] == 50
     assert settled.json()["obligation"]["status"] == "settled"
 
     # Double settlement is rejected and does not move the book.
-    assert client.post(f"/api/obligations/{obligation}/settle").status_code == 409
+    assert (
+        client.post(
+            f"/api/obligations/{obligation}/settle", json={"shares": 150}
+        ).status_code
+        == 409
+    )
     assert client.get("/api/state").json()["book"]["available_shares"] == 50
 
 
@@ -250,7 +273,12 @@ def test_book_available_matches_ledger_after_full_lifecycle(client):
     client.post("/api/recalls", json={"batch_ids": [first, second]})
     client.post(f"/api/batches/{first}/arrive")
     client.post(f"/api/batches/{second}/arrive")
-    assert client.post(f"/api/obligations/{obligation}/settle").status_code == 200
+    assert (
+        client.post(
+            f"/api/obligations/{obligation}/settle", json={"shares": 150}
+        ).status_code
+        == 200
+    )
     # on hand 10 + arrived 200 - settled 150 = 60
     assert client.get("/api/state").json()["book"]["available_shares"] == 60
 
@@ -258,7 +286,12 @@ def test_book_available_matches_ledger_after_full_lifecycle(client):
 def test_correction_cannot_make_the_book_negative(client):
     setup_book(client, on_hand_shares=100)
     obligation = add_obligation(client, "2026-12-10", 80)
-    assert client.post(f"/api/obligations/{obligation}/settle").status_code == 200
+    assert (
+        client.post(
+            f"/api/obligations/{obligation}/settle", json={"shares": 80}
+        ).status_code
+        == 200
+    )
     response = client.put(
         "/api/book", json={"symbol": "600000", "on_hand_shares": 10}
     )
@@ -270,7 +303,10 @@ def test_unknown_ids_return_404(client):
     setup_book(client)
     assert client.post("/api/recalls", json={"batch_ids": [999]}).status_code == 404
     assert client.post("/api/batches/999/arrive").status_code == 404
-    assert client.post("/api/obligations/999/settle").status_code == 404
+    assert (
+        client.post("/api/obligations/999/settle", json={"shares": 1}).status_code
+        == 404
+    )
     assert (
         client.patch(
             "/api/batches/999/expected-arrival",
